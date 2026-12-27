@@ -63,8 +63,6 @@ Amaç yalnızca bir kontrol ekranı sunmak değil; eksen yönleri, termistör ge
 
 ## Depo Yapısı
 
-> **Not:** Sanal ortam (`.venv/`), günlük dosyaları (`logs/`), yerel ayarlar (`config/settings.json`), `__pycache__/` ve `*.bak*` yedek dosyaları repoya dahil edilmemiştir.
-
 ```text
 rigid3d_zero2_project/
 ├── rigid3d_studio.py        # Uygulama başlatıcısı
