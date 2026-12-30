@@ -24,7 +24,7 @@ class AppConfig:
     baud: int = 115200
     bed_x: float = 200.0
     bed_y: float = 200.0
-    bed_z: float = 200.0
+    bed_z: float = 186.0
     xy_feed: int = 600
     z_feed: int = 150
     e_feed: int = 150
@@ -52,6 +52,7 @@ def load_config() -> AppConfig:
         raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         valid = {k: v for k, v in raw.items() if k in AppConfig.__dataclass_fields__}
         cfg = AppConfig(**valid)
+        cfg.bed_z = min(cfg.bed_z, 186.0)
         if not isinstance(cfg.presets, dict) or not cfg.presets:
             cfg.presets = _default_presets()
         return cfg

@@ -21,9 +21,9 @@ class TempGraph(tk.Canvas):
     def __init__(self, master, **kwargs):
         super().__init__(
             master,
-            bg="#141820",
+            bg="#1a1a1a",
             highlightthickness=1,
-            highlightbackground="#2b3342",
+            highlightbackground="#333333",
             **kwargs,
         )
         self.samples = deque(maxlen=2400)
@@ -169,9 +169,9 @@ class BedPreview2D(tk.Canvas):
     ):
         super().__init__(
             master,
-            bg="#12161d",
+            bg="#1a1a1a",
             highlightthickness=1,
-            highlightbackground="#2b3342",
+            highlightbackground="#333333",
             **kwargs,
         )
         self.bed_x = max(50.0, bed_x)
@@ -234,7 +234,7 @@ class BedPreview2D(tk.Canvas):
             return ox + x * scale, oy - y * scale
 
         # --- X-Y TABLA ---
-        self.create_rectangle(ox, oy - bh, ox + bw, oy, fill="#19202b", outline="#4b5563", width=2)
+        self.create_rectangle(ox, oy - bh, ox + bw, oy, fill="#262626", outline="#4b5563", width=2)
 
         step = 20 if max(self.bed_x, self.bed_y) <= 220 else 25
         v = 0.0
@@ -290,7 +290,7 @@ class BedPreview2D(tk.Canvas):
         z_mid = (z_x0 + z_x1) / 2.0
 
         # Ray cercevesi
-        self.create_rectangle(z_x0, z_top, z_x1, oy, fill="#19202b", outline="#4b5563", width=2)
+        self.create_rectangle(z_x0, z_top, z_x1, oy, fill="#262626", outline="#4b5563", width=2)
 
         # Ustte nozul ucu simgesi (Z=0 noktasi)
         self.create_polygon(
@@ -366,3 +366,40 @@ class BedPreview2D(tk.Canvas):
             ox + bw, oy - bh - 11, anchor="e",
             text=f"X:{x:.1f} Y:{y:.1f}", fill="#e5e7eb", font=FONT_MONO_SM, tags="overlay",
         )
+
+
+class JogPad(tk.Canvas):
+    """Yuvarlak X-Y hareket paneli; ortadaki dugme X-Y home yapar."""
+
+    SIZE = 152
+
+    def __init__(self, master, on_jog, on_home, **kwargs):
+        super().__init__(master, width=self.SIZE, height=self.SIZE, highlightthickness=0, **kwargs)
+        c, r = self.SIZE / 2, self.SIZE / 2 - 4
+        for start, label, dx, dy, axis, sign in (
+            (45, "Y+", 0, -1, "Y", 1), (135, "X-", -1, 0, "X", -1),
+            (225, "Y-", 0, 1, "Y", -1), (315, "X+", 1, 0, "X", 1),
+        ):
+            tag = f"jog_{label}"
+            arc = self.create_arc(c - r, c - r, c + r, c + r, start=start, extent=90,
+                                  fill="#2f3237", outline="#121212", width=3, tags=tag)
+            self.create_text(c + dx * r * 0.68, c + dy * r * 0.68, text=label,
+                             fill="#e5e7eb", font=FONT_BOLD, tags=tag)
+            self._bind_button(tag, arc, "#2f3237", lambda a=axis, s=sign: on_jog(a, s))
+        home = self.create_oval(c - 28, c - 28, c + 28, c + 28, fill="#1565c0",
+                                outline="#121212", width=3, tags="home")
+        self.create_text(c, c, text="\u2302 XY", fill="#ffffff", font=FONT_BOLD, tags="home")
+        self._bind_button("home", home, "#1565c0", on_home)
+
+    def _bind_button(self, tag, item, color, action) -> None:
+        def paint(fill):
+            if str(self.cget("state")) != "disabled":
+                self.itemconfigure(item, fill=fill)
+
+        def click(_event):
+            if str(self.cget("state")) != "disabled":
+                action()
+
+        self.tag_bind(tag, "<Enter>", lambda _e: paint("#1976d2"))
+        self.tag_bind(tag, "<Leave>", lambda _e: paint(color))
+        self.tag_bind(tag, "<Button-1>", click)

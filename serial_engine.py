@@ -18,6 +18,57 @@ RE_RESEND = re.compile(r"(?:Resend:|rs\s+N?)(\d+)", re.IGNORECASE)
 TR_TRANS = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
 
 
+Z_LIMIT = 186.0  # olculen guvenli Z yolu (mm)
+RE_ZPOS = re.compile(r"^X:\S+\s+Y:\S+\s+Z:(-?\d+(?:\.\d+)?)")
+
+
+class ZGuard:
+    """Gonderilen komutlardan Z konumunu izler, Z_LIMIT'i asani reddeder."""
+
+    def __init__(self):
+        self.z = None  # None: konum bilinmiyor
+        self.absolute = True
+
+    def copy(self) -> "ZGuard":
+        g = ZGuard()
+        g.z, g.absolute = self.z, self.absolute
+        return g
+
+    def apply(self, text: str) -> Optional[str]:
+        """Komutu isler; reddedilirse sebebini dondurur."""
+        for line in text.upper().splitlines():
+            line = re.sub(r"^\s*N\d+\s*", "", line.split(";")[0].split("*")[0]).strip()
+            m = re.match(r"([GM])0*(\d+)", line)
+            if not m:
+                continue
+            code = m.group(1) + m.group(2)
+            rest = line[m.end():]
+            zm = re.search(r"Z\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))", rest)
+            val = float(zm.group(1)) if zm else None
+            if code == "G90":
+                self.absolute = True
+            elif code == "G91":
+                self.absolute = False
+            elif code == "G28":
+                if "Z" in rest or not re.search(r"[XY]", rest):
+                    self.z = 0.0
+            elif code in ("G92", "M206") and val is not None and (code == "G92" or val != 0):
+                return f"{code} Z koordinati kaydirir, sinir korumasi icin engellendi"
+            elif code in ("G0", "G1", "G2", "G3") and val is not None:
+                if self.absolute:
+                    target = val
+                elif self.z is not None:
+                    target = self.z + val
+                elif val <= 0:
+                    continue
+                else:
+                    return "Z konumu bilinmiyor, once G28 yapin"
+                if target > Z_LIMIT + 0.001:
+                    return f"Z{target:.2f} siniri asiyor (en fazla Z{Z_LIMIT:.0f})"
+                self.z = target
+        return None
+
+
 def setup_logger(log_dir: Path) -> logging.Logger:
     log_dir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("rigid3d_studio")
@@ -61,6 +112,7 @@ class SerialEngine:
         self.log = logger
         self.ser: Optional[serial.Serial] = None
         self._lock = threading.RLock()
+        self.zguard = ZGuard()
         self._running = False
         self.connected = False
         self.halted = False
@@ -96,6 +148,7 @@ class SerialEngine:
                     self.ser = ser
                     self.connected = True
                     self.halted = False
+                    self.zguard = ZGuard()
                     self.busy = False
                     self.busy_label = ""
                     self._running = True
@@ -176,6 +229,10 @@ class SerialEngine:
                 self._resend_line = int(m_rs.group(1))
                 self._resend_event.set()
 
+            m_pos = RE_ZPOS.match(line)
+            if m_pos and self.zguard.z is not None:
+                self.zguard.z = float(m_pos.group(1))
+
             self._emit("rx", line)
 
             if line == "ok" or line.startswith("ok "):
@@ -191,9 +248,15 @@ class SerialEngine:
         with self._lock:
             if not self.connected or self.ser is None or not self.ser.is_open:
                 return False
+            trial = self.zguard.copy()
+            reason = trial.apply(cmd)
+            if reason:
+                self._emit("err", f"Engellendi ({cmd}): {reason}")
+                return False
             try:
                 self.ser.write((cmd + "\n").encode("ascii"))
                 self.ser.flush()
+                self.zguard = trial
             except (serial.SerialException, OSError) as exc:
                 self.log.error("Yazma hatasi (%s): %s", cmd, exc)
                 self._emit("err", f"Gonderim hatasi ({cmd}): {exc}")
@@ -227,6 +290,7 @@ class SerialEngine:
     def quick_stop(self) -> None:
         self.log.warning("Hizli durdurma (M410) gonderildi.")
         self.send_raw("M410", log_tx=True)
+        self.zguard.z = None
 
     def send_exclusive(self, cmds: List[str], label: str, timeout: float = 90.0) -> bool:
         with self._lock:
@@ -242,6 +306,12 @@ class SerialEngine:
             if self.busy:
                 self._emit("sys", f"Su an '{self.busy_label}' suruyor, bitmesini bekleyin.")
                 return False
+            trial = self.zguard.copy()
+            for c in cmds:
+                reason = trial.apply(c)
+                if reason:
+                    self._emit("err", f"{label} engellendi: {reason}")
+                    return False
             self.busy = True
             self.busy_label = label
 
@@ -306,6 +376,12 @@ class SerialEngine:
         with self._lock:
             if not self.connected or self.halted or self.busy or self.printing or not lines:
                 return False
+            trial = self.zguard.copy()
+            for n, c in enumerate(lines, 1):
+                reason = trial.apply(c)
+                if reason:
+                    self._emit("err", f"Baski baslatilmadi, komut {n} ({c}): {reason}")
+                    return False
             self.printing = True
             self.busy = True
             self.busy_label = "Baski"
@@ -489,6 +565,10 @@ class SerialEngine:
             self._clear_inject_queue()
             if aborted and self.connected and not self.halted:
                 for safe_cmd in ("M104 S0", "M140 S0", "M107", "G91", "G1 Z5 F180", "G90"):
+                    if safe_cmd.startswith("G1 Z"):
+                        z = self.zguard.z
+                        lift = 0.0 if z is None else min(5.0, max(0.0, Z_LIMIT - z))
+                        safe_cmd = f"G1 Z{lift:.2f} F180"
                     self.send_raw(safe_cmd, log_tx=True)
                     time.sleep(0.08)
             with self._lock:

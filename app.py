@@ -1,4 +1,5 @@
 """Rigid3D Zero2 Studio v2.1 — Ana masaustu uygulamasi."""
+import re
 from datetime import datetime
 from pathlib import Path
 import queue
@@ -11,11 +12,18 @@ from . import __version__
 from .config import AppConfig, LOG_DIR, load_config, save_config
 from .gcode import GCodeProgram, load_gcode
 from .printer_state import PrinterState, parse_line
-from .serial_engine import SerialEngine, list_serial_ports, setup_logger
-from .widgets import BedPreview2D, TempGraph
+from .serial_engine import SerialEngine, list_serial_ports, setup_logger, Z_LIMIT
+from .widgets import BedPreview2D, JogPad, TempGraph
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
+for _name, _values in (
+    ("CTk", {"fg_color": "#121212"}),
+    ("CTkFrame", {"fg_color": "#1e1e1e", "top_fg_color": "#1e1e1e"}),
+    ("CTkButton", {"fg_color": "#1976d2", "hover_color": "#1259a0", "corner_radius": 6}),
+):
+    for _key, _value in _values.items():
+        ctk.ThemeManager.theme[_name][_key] = [_value, _value] if _key.endswith("color") else _value
 
 
 def _fmt_dur(seconds: float) -> str:
@@ -38,7 +46,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self.cfg: AppConfig = load_config()
         self.logger = setup_logger(LOG_DIR)
         self.events: queue.Queue = queue.Queue()
-        self.state = PrinterState()
+        self.printer = PrinterState()
         self.engine = SerialEngine(self.events, self.logger)
 
         self.program: Optional[GCodeProgram] = None
@@ -70,8 +78,54 @@ class Rigid3DStudioApp(ctk.CTk):
         self.bind("<Control-k>", lambda _e: self._clear_console())
         self.bind("<Control-d>", lambda _e: self._run_full_diag())
 
+        for key, axis, sign in (("Left", "X", -1), ("Right", "X", 1), ("Up", "Y", 1),
+                                ("Down", "Y", -1), ("w", "Z", -1), ("s", "Z", 1)):
+            self.bind(f"<Control-{key}>", lambda _e, a=axis, s=sign: self._key_jog(a, s))
+        self.bind("<Control-h>", lambda _e: self._key_home())
+        self._build_statusbar()
+
         self.after(50, self._drain_events)
         self.after(2500, self._poll_status)
+
+    def _build_statusbar(self) -> None:
+        bar = ctk.CTkFrame(self, corner_radius=0, height=24, fg_color="#111827")
+        bar.grid(row=3, column=0, columnspan=2, sticky="ew")
+        font = ctk.CTkFont(size=11)
+        self.status_left = ctk.CTkLabel(bar, text="", font=font, text_color="#9ca3af", height=22)
+        self.status_left.pack(side="left", padx=12)
+        ctk.CTkLabel(
+            bar, font=font, text_color="#6b7280", height=22,
+            text="Ctrl+Oklar: X/Y  |  Ctrl+W/S: Z yukari/asagi  |  Ctrl+H: Home  |  Ctrl+O: Dosya",
+        ).pack(side="right", padx=12)
+        self._update_statusbar()
+
+    def _update_statusbar(self) -> None:
+        parts = ["Bagli" if self.printer.connected else "Bagli degil", f"Z siniri: {Z_LIMIT:.0f} mm"]
+        if self.program:
+            parts.append(f"Dosya: {self.program.path.name}")
+            parts.append(f"Yukseklik: {self.program.max_z:.1f} mm")
+            parts.append(f"Tahmini: {self._fmt_duration(self.program.est_seconds)}")
+        self.status_left.configure(text="   •   ".join(parts))
+        self.after(1000, self._update_statusbar)
+
+    @staticmethod
+    def _fmt_duration(seconds: float) -> str:
+        minutes = int(round(seconds / 60.0))
+        return f"{minutes // 60} sa {minutes % 60} dk"
+
+    def _key_jog(self, axis: str, sign: int) -> None:
+        focus = self.focus_get()
+        if focus is not None and focus.winfo_class() == "Entry":
+            return
+        if self.printer.connected and not self.printer.printing and not self.printer.busy:
+            self._jog(axis, sign)
+
+    def _key_home(self) -> None:
+        focus = self.focus_get()
+        if focus is not None and focus.winfo_class() == "Entry":
+            return
+        if self.printer.connected and not self.printer.printing and not self.printer.busy:
+            self._run_exclusive(["G28", "M114"], "G28")
 
     # === ANA YERLESIM ===
     def _build_layout(self) -> None:
@@ -140,14 +194,14 @@ class Rigid3DStudioApp(ctk.CTk):
         for r, (key, title) in enumerate(items):
             btn = ctk.CTkButton(
                 nav, text=title, anchor="w", height=38, corner_radius=6,
-                fg_color="transparent", hover_color="#1f2937",
+                fg_color="transparent", hover_color="#2a2a2a",
                 font=ctk.CTkFont(size=13, weight="bold"),
                 command=lambda k=key: self._show_page(k),
             )
             btn.grid(row=r, column=0, sticky="ew", padx=8, pady=(8 if r == 0 else 2, 2))
             self._nav_buttons[key] = btn
 
-        mini = ctk.CTkFrame(nav, fg_color="#151b24", corner_radius=6)
+        mini = ctk.CTkFrame(nav, fg_color="#262626", corner_radius=6)
         mini.grid(row=11, column=0, sticky="ew", padx=8, pady=8)
         ctk.CTkLabel(mini, text="Canli Durum", font=ctk.CTkFont(size=11, weight="bold"), text_color="#9ca3af").pack(anchor="w", padx=8, pady=(6, 2))
         self.side_pos = ctk.CTkLabel(
@@ -180,12 +234,12 @@ class Rigid3DStudioApp(ctk.CTk):
 
         chdr = ctk.CTkFrame(self.console_wrap, fg_color="transparent")
         chdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 4))
-        self.btn_toggle_console = ctk.CTkButton(chdr, text="▼ Seri Konsol", width=116, height=26, fg_color="#1f2937", command=self._toggle_console)
+        self.btn_toggle_console = ctk.CTkButton(chdr, text="▼ Seri Konsol", width=116, height=26, fg_color="#2a2a2a", command=self._toggle_console)
         self.btn_toggle_console.pack(side="left", padx=(0, 8))
 
         for mcmd in ("M119", "M114", "M105", "M503", "M120", "M121"):
             ctk.CTkButton(
-                chdr, text=mcmd, width=52, height=24, fg_color="#243044",
+                chdr, text=mcmd, width=52, height=24, fg_color="#2f3237",
                 command=lambda c=mcmd: self._send_console_quick(c),
             ).pack(side="left", padx=2)
 
@@ -225,7 +279,7 @@ class Rigid3DStudioApp(ctk.CTk):
         for k, frame in self._pages.items():
             if k == key:
                 frame.grid(row=0, column=0, sticky="nsew")
-                self._nav_buttons[k].configure(fg_color="#1d4ed8")
+                self._nav_buttons[k].configure(fg_color="#1976d2")
             else:
                 frame.grid_forget()
                 self._nav_buttons[k].configure(fg_color="transparent")
@@ -260,18 +314,18 @@ class Rigid3DStudioApp(ctk.CTk):
         self.pos_banner = ctk.CTkLabel(
             left, text="X: 0.00   Y: 0.00   Z: 0.00   E: 0.00",
             font=ctk.CTkFont(family="DejaVu Sans Mono", size=14, weight="bold"),
-            fg_color="#151b24", corner_radius=6, pady=10,
+            fg_color="#262626", corner_radius=6, pady=10,
         )
         self.pos_banner.pack(fill="x", padx=12, pady=(12, 8))
 
-        sf = ctk.CTkFrame(left, fg_color="#19202b")
+        sf = ctk.CTkFrame(left, fg_color="#262626")
         sf.pack(fill="x", padx=12, pady=4)
         ctk.CTkLabel(sf, text="Adim (mm):").pack(side="left", padx=10, pady=8)
         self.step_seg = ctk.CTkSegmentedButton(sf, values=["0.1", "1", "10", "50"])
         self.step_seg.set(str(int(self.cfg.jog_step)) if self.cfg.jog_step >= 1 else str(self.cfg.jog_step))
         self.step_seg.pack(side="right", padx=10, pady=8)
 
-        ff = ctk.CTkFrame(left, fg_color="#19202b")
+        ff = ctk.CTkFrame(left, fg_color="#262626")
         ff.pack(fill="x", padx=12, pady=4)
         for lbl, attr, val in (("XY Hiz:", "xy_feed_entry", self.cfg.xy_feed), ("Z Hiz:", "z_feed_entry", self.cfg.z_feed), ("E Hiz:", "e_feed_entry", self.cfg.e_feed)):
             ctk.CTkLabel(ff, text=lbl).pack(side="left", padx=(10, 3), pady=8)
@@ -280,22 +334,24 @@ class Rigid3DStudioApp(ctk.CTk):
             ent.pack(side="left", padx=(0, 6))
             setattr(self, attr, ent)
 
-        jg = ctk.CTkFrame(left, fg_color="#151b24")
-        jg.pack(fill="x", padx=12, pady=10)
-        for c in range(5):
-            jg.grid_columnconfigure(c, weight=1)
+        jg = ctk.CTkFrame(left, fg_color="#262626")
+        jg.pack(fill="x", padx=12, pady=4)
+        jg.grid_columnconfigure((0, 1), weight=1)
 
-        self._reg_motion(ctk.CTkButton(jg, text="Y+", width=76, height=44, command=lambda: self._jog("Y", 1))).grid(row=0, column=1, padx=4, pady=6)
-        self._reg_motion(ctk.CTkButton(jg, text="X-", width=76, height=44, command=lambda: self._jog("X", -1))).grid(row=1, column=0, padx=4, pady=4)
-        self._reg_motion(ctk.CTkButton(jg, text="Home XY", width=76, height=44, fg_color="#374151", command=lambda: self._run_exclusive(["G28 X Y"], "Home XY"))).grid(row=1, column=1, padx=4, pady=4)
-        self._reg_motion(ctk.CTkButton(jg, text="X+", width=76, height=44, command=lambda: self._jog("X", 1))).grid(row=1, column=2, padx=4, pady=4)
-        self._reg_motion(ctk.CTkButton(jg, text="Y-", width=76, height=44, command=lambda: self._jog("Y", -1))).grid(row=2, column=1, padx=4, pady=6)
+        def home_xy():
+            self._run_exclusive(["G28 X Y"], "Home XY")
 
-        self._reg_motion(ctk.CTkButton(jg, text="Z+ (Asagi)", width=86, height=44, fg_color="#0f766e", command=lambda: self._jog("Z", 1))).grid(row=0, column=4, padx=6, pady=6)
-        self._reg_motion(ctk.CTkButton(jg, text="Home Z", width=86, height=44, fg_color="#374151", command=lambda: self._run_exclusive(["G28 Z"], "Home Z"))).grid(row=1, column=4, padx=6, pady=4)
-        self._reg_motion(ctk.CTkButton(jg, text="Z- (Yukari)", width=86, height=44, fg_color="#0f766e", command=lambda: self._jog("Z", -1))).grid(row=2, column=4, padx=6, pady=6)
+        pad = JogPad(jg, lambda axis, sign: self._jog(axis, sign), home_xy, bg="#262626")
+        self._reg_motion(pad).grid(row=0, column=0, rowspan=3, padx=8, pady=4)
+        for row, (text, cmd, color) in enumerate((
+            ("\u25b2  Z yukar\u0131", lambda: self._jog("Z", -1), "#2f3237"),
+            ("\u2302  Home Z", lambda: self._run_exclusive(["G28 Z"], "Home Z"), "#1565c0"),
+            ("\u25bc  Z a\u015fa\u011f\u0131", lambda: self._jog("Z", 1), "#2f3237"),
+        )):
+            btn = ctk.CTkButton(jg, text=text, width=110, height=40, fg_color=color, command=cmd)
+            self._reg_motion(btn).grid(row=row, column=1, padx=8, pady=4)
 
-        ex = ctk.CTkFrame(left, fg_color="#19202b")
+        ex = ctk.CTkFrame(left, fg_color="#262626")
         ex.pack(fill="x", padx=12, pady=4)
         ctk.CTkLabel(ex, text="Ekstruder (mm):").pack(side="left", padx=10, pady=8)
         self.e_step_entry = ctk.CTkEntry(ex, width=56)
@@ -332,7 +388,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self.ctrl_bed_view = BedPreview2D(right, self.cfg.bed_x, self.cfg.bed_y, self.cfg.bed_z)
         self.ctrl_bed_view.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 6))
 
-        qcard = ctk.CTkFrame(right, fg_color="#151b24", corner_radius=6)
+        qcard = ctk.CTkFrame(right, fg_color="#262626", corner_radius=6)
         qcard.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
         for c in range(4):
             qcard.grid_columnconfigure(c, weight=1)
@@ -344,13 +400,13 @@ class Rigid3DStudioApp(ctk.CTk):
 
         self._reg_motion(ctk.CTkButton(qcard, text="Merkez", height=32, fg_color="#0f766e", command=lambda: self._goto_quick("center"))).grid(row=1, column=0, sticky="ew", padx=4, pady=3)
         self._reg_motion(ctk.CTkButton(qcard, text="Park (0,0)", height=32, fg_color="#374151", command=lambda: self._goto_quick("park"))).grid(row=1, column=1, sticky="ew", padx=4, pady=3)
-        self._reg_motion(ctk.CTkButton(qcard, text="Bakim (Z50)", height=32, fg_color="#1d4ed8", command=lambda: self._goto_quick("service"))).grid(row=1, column=2, sticky="ew", padx=4, pady=3)
-        self._reg_motion(ctk.CTkButton(qcard, text="Tabla Z100", height=32, fg_color="#1e40af", command=lambda: self._goto_quick("drop100"))).grid(row=1, column=3, sticky="ew", padx=4, pady=3)
+        self._reg_motion(ctk.CTkButton(qcard, text="Bakim (Z50)", height=32, fg_color="#1976d2", command=lambda: self._goto_quick("service"))).grid(row=1, column=2, sticky="ew", padx=4, pady=3)
+        self._reg_motion(ctk.CTkButton(qcard, text="Tabla Z100", height=32, fg_color="#1565c0", command=lambda: self._goto_quick("drop100"))).grid(row=1, column=3, sticky="ew", padx=4, pady=3)
 
-        self._reg_motion(ctk.CTkButton(qcard, text="Sol-On", height=30, fg_color="#243044", command=lambda: self._goto_quick("FL"))).grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 8))
-        self._reg_motion(ctk.CTkButton(qcard, text="Sag-On", height=30, fg_color="#243044", command=lambda: self._goto_quick("FR"))).grid(row=2, column=1, sticky="ew", padx=4, pady=(2, 8))
-        self._reg_motion(ctk.CTkButton(qcard, text="Sol-Arka", height=30, fg_color="#243044", command=lambda: self._goto_quick("BL"))).grid(row=2, column=2, sticky="ew", padx=4, pady=(2, 8))
-        self._reg_motion(ctk.CTkButton(qcard, text="Sag-Arka", height=30, fg_color="#243044", command=lambda: self._goto_quick("BR"))).grid(row=2, column=3, sticky="ew", padx=4, pady=(2, 8))
+        self._reg_motion(ctk.CTkButton(qcard, text="Sol-On", height=30, fg_color="#2f3237", command=lambda: self._goto_quick("FL"))).grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 8))
+        self._reg_motion(ctk.CTkButton(qcard, text="Sag-On", height=30, fg_color="#2f3237", command=lambda: self._goto_quick("FR"))).grid(row=2, column=1, sticky="ew", padx=4, pady=(2, 8))
+        self._reg_motion(ctk.CTkButton(qcard, text="Sol-Arka", height=30, fg_color="#2f3237", command=lambda: self._goto_quick("BL"))).grid(row=2, column=2, sticky="ew", padx=4, pady=(2, 8))
+        self._reg_motion(ctk.CTkButton(qcard, text="Sag-Arka", height=30, fg_color="#2f3237", command=lambda: self._goto_quick("BR"))).grid(row=2, column=3, sticky="ew", padx=4, pady=(2, 8))
         return p
 
     # === SAYFA: SICAKLIK ===
@@ -378,7 +434,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self.temp_graph.set_window(self.cfg.graph_window)
         self.temp_graph.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
 
-        ctrl = ctk.CTkFrame(p, fg_color="#19202b", corner_radius=6)
+        ctrl = ctk.CTkFrame(p, fg_color="#262626", corner_radius=6)
         ctrl.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 12))
         ctrl.grid_columnconfigure((0, 1, 2), weight=1)
 
@@ -455,7 +511,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self.lv_zhop.insert(0, str(self.cfg.level_z_hop))
         self.lv_zhop.pack(side="left", padx=4)
 
-        lv_grid = ctk.CTkFrame(left, fg_color="#151b24")
+        lv_grid = ctk.CTkFrame(left, fg_color="#262626")
         lv_grid.pack(fill="x", padx=12, pady=6)
         lv_grid.grid_columnconfigure((0, 1, 2), weight=1)
         self._reg_motion(ctk.CTkButton(lv_grid, text="Sol-Arka", height=38, command=lambda: self._goto_corner("BL"))).grid(row=0, column=0, sticky="ew", padx=6, pady=6)
@@ -464,7 +520,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self._reg_motion(ctk.CTkButton(lv_grid, text="Sol-On", height=38, command=lambda: self._goto_corner("FL"))).grid(row=2, column=0, sticky="ew", padx=6, pady=6)
         self._reg_motion(ctk.CTkButton(lv_grid, text="Sag-On", height=38, command=lambda: self._goto_corner("FR"))).grid(row=2, column=2, sticky="ew", padx=6, pady=6)
 
-        ec = ctk.CTkFrame(left, fg_color="#19202b")
+        ec = ctk.CTkFrame(left, fg_color="#262626")
         ec.pack(fill="x", padx=12, pady=(14, 12))
         ctk.CTkLabel(ec, text="E-Step Hesaplayici (Extruder Kalibrasyonu)", font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=10, pady=(10, 4))
         er = ctk.CTkFrame(ec, fg_color="transparent")
@@ -499,11 +555,11 @@ class Rigid3DStudioApp(ctk.CTk):
             ("M301", "Nozul PID (M301)", ("P", "I", "D")),
         ]
         for code, title, keys in sections:
-            box = ctk.CTkFrame(right, fg_color="#151b24")
+            box = ctk.CTkFrame(right, fg_color="#262626")
             box.pack(fill="x", padx=12, pady=3)
             ctk.CTkLabel(box, text=title, width=155, anchor="w", font=ctk.CTkFont(size=12, weight="bold")).pack(side="left", padx=8, pady=7)
             self.param_entries[code] = {}
-            defaults = getattr(self.state, code.lower())
+            defaults = getattr(self.printer, code.lower())
             for k in keys:
                 ctk.CTkLabel(box, text=k, font=ctk.CTkFont(size=11)).pack(side="left", padx=(4, 1))
                 ent = ctk.CTkEntry(box, width=56)
@@ -527,7 +583,7 @@ class Rigid3DStudioApp(ctk.CTk):
         ctk.CTkButton(left, text="G-code Dosyasi Sec (Ctrl+O)", height=40, command=self._select_gcode).pack(fill="x", padx=12, pady=(12, 6))
         self.meta_box = ctk.CTkLabel(
             left, text="Dosya secilmedi.", justify="left", anchor="w",
-            fg_color="#151b24", corner_radius=6, padx=12, pady=10,
+            fg_color="#262626", corner_radius=6, padx=12, pady=10,
             font=ctk.CTkFont(family="DejaVu Sans Mono", size=11),
         )
         self.meta_box.pack(fill="x", padx=12, pady=4)
@@ -537,7 +593,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self.checksum_var = ctk.BooleanVar(value=self.cfg.use_checksum)
         ctk.CTkCheckBox(left, text="Satir numarasi + XOR Checksum (M110)", variable=self.checksum_var).pack(anchor="w", padx=12, pady=8)
 
-        pr = ctk.CTkFrame(left, fg_color="#151b24")
+        pr = ctk.CTkFrame(left, fg_color="#262626")
         pr.pack(fill="x", padx=12, pady=6)
         self.progress = ctk.CTkProgressBar(pr)
         self.progress.set(0)
@@ -579,7 +635,7 @@ class Rigid3DStudioApp(ctk.CTk):
         p = ctk.CTkFrame(self.page_host, corner_radius=8)
         p.grid_columnconfigure(0, weight=1)
 
-        es_box = ctk.CTkFrame(p, fg_color="#151b24")
+        es_box = ctk.CTkFrame(p, fg_color="#262626")
         es_box.pack(fill="x", padx=14, pady=(14, 8))
         ctk.CTkLabel(es_box, text="Canli Endstop Durumu (M119)", font=ctk.CTkFont(size=14, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
         grid = ctk.CTkFrame(es_box, fg_color="transparent")
@@ -605,12 +661,12 @@ class Rigid3DStudioApp(ctk.CTk):
 
         self.fw_label = ctk.CTkLabel(
             p, text="Firmware: -   |   Makine: Rigid3D Zero2   |   Yetkiler: -",
-            justify="left", anchor="w", fg_color="#151b24", corner_radius=6, padx=12, pady=10,
+            justify="left", anchor="w", fg_color="#262626", corner_radius=6, padx=12, pady=10,
             font=ctk.CTkFont(family="DejaVu Sans Mono", size=11),
         )
         self.fw_label.pack(fill="x", padx=14, pady=8)
 
-        lcd = ctk.CTkFrame(p, fg_color="#151b24")
+        lcd = ctk.CTkFrame(p, fg_color="#262626")
         lcd.pack(fill="x", padx=14, pady=6)
         ctk.CTkLabel(lcd, text="2004 LCD Mesaj Testi (M117)", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=12, pady=(8, 4))
         lr = ctk.CTkFrame(lcd, fg_color="transparent")
@@ -626,7 +682,7 @@ class Rigid3DStudioApp(ctk.CTk):
         p = ctk.CTkFrame(self.page_host, corner_radius=8)
         ctk.CTkLabel(p, text="Uygulama ve Yazici Ayarlari", font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=16, pady=(14, 8))
 
-        grid = ctk.CTkFrame(p, fg_color="#151b24")
+        grid = ctk.CTkFrame(p, fg_color="#262626")
         grid.pack(fill="x", padx=16, pady=6)
         fields = [
             ("Tabla X (mm):", "set_bx", str(self.cfg.bed_x)),
@@ -665,8 +721,8 @@ class Rigid3DStudioApp(ctk.CTk):
                 self.port_menu.set(devs[0])
 
     def _toggle_connect(self) -> None:
-        if self.state.connected:
-            if self.state.printing and not messagebox.askyesno("Baski Suruyor", "Baski iptal edilip baglanti kesilsin mi?"):
+        if self.printer.connected:
+            if self.printer.printing and not messagebox.askyesno("Baski Suruyor", "Baski iptal edilip baglanti kesilsin mi?"):
                 return
             self.engine.disconnect()
             return
@@ -685,29 +741,29 @@ class Rigid3DStudioApp(ctk.CTk):
         self.engine.connect_async(port, baud)
 
     def _sync_ui_locks(self) -> None:
-        can_move = self.state.connected and not self.state.busy and not self.state.printing and not self.state.halted
+        can_move = self.printer.connected and not self.printer.busy and not self.printer.printing and not self.printer.halted
         m_state = "normal" if can_move else "disabled"
         for w in self._motion_widgets:
             w.configure(state=m_state)
 
-        can_fan = self.state.connected and not self.state.halted
+        can_fan = self.printer.connected and not self.printer.halted
         f_state = "normal" if can_fan else "disabled"
         for w in self._fan_widgets:
             w.configure(state=f_state)
 
-        self.btn_estop.configure(state="normal" if self.state.connected else "disabled")
-        self.btn_qstop.configure(state="normal" if (self.state.connected and not self.state.halted) else "disabled")
+        self.btn_estop.configure(state="normal" if self.printer.connected else "disabled")
+        self.btn_qstop.configure(state="normal" if (self.printer.connected and not self.printer.halted) else "disabled")
 
-        if not self.state.connected:
+        if not self.printer.connected:
             self.state_badge.configure(text="BAGLI DEGIL", fg_color="#374151")
-        elif self.state.halted:
+        elif self.printer.halted:
             self.state_badge.configure(text="KILITLI (HALT)", fg_color="#991b1b")
-        elif self.state.printing:
-            txt = "DURAKLATILDI" if self.state.paused else "BASKIDA"
-            col = "#b45309" if self.state.paused else "#1d4ed8"
+        elif self.printer.printing:
+            txt = "DURAKLATILDI" if self.printer.paused else "BASKIDA"
+            col = "#b45309" if self.printer.paused else "#1976d2"
             self.state_badge.configure(text=txt, fg_color=col)
-        elif self.state.busy:
-            self.state_badge.configure(text=self.state.busy_label[:16].upper(), fg_color="#0e7490")
+        elif self.printer.busy:
+            self.state_badge.configure(text=self.printer.busy_label[:16].upper(), fg_color="#0e7490")
         else:
             self.state_badge.configure(text="HAZIR", fg_color="#15803d")
 
@@ -737,16 +793,16 @@ class Rigid3DStudioApp(ctk.CTk):
                 break
 
             if kind == "connected":
-                self.state.connected = True
-                self.state.halted = False
+                self.printer.connected = True
+                self.printer.halted = False
                 self.btn_connect.configure(state="normal", text="Baglantiyi Kes", fg_color="#4b5563")
                 self._log(f"[SISTEM] Baglandi: {payload}", "ok")
                 self._sync_ui_locks()
             elif kind == "disconnected":
-                self.state.connected = False
-                self.state.busy = False
-                self.state.printing = False
-                self.state.paused = False
+                self.printer.connected = False
+                self.printer.busy = False
+                self.printer.printing = False
+                self.printer.paused = False
                 self.autoreport_enabled = False
                 self._last_sent_fan = None
                 self.btn_connect.configure(state="normal", text="Baglan", fg_color="#1f6aa5")
@@ -755,12 +811,12 @@ class Rigid3DStudioApp(ctk.CTk):
                 self._sync_ui_locks()
             elif kind == "busy":
                 is_b, lbl = payload
-                self.state.busy = is_b
-                self.state.busy_label = lbl
+                self.printer.busy = is_b
+                self.printer.busy_label = lbl
                 self._sync_ui_locks()
             elif kind == "homed":
                 for ax in payload:
-                    self.state.homed[ax] = True
+                    self.printer.homed[ax] = True
             elif kind == "sys":
                 self._log(f"[SISTEM] {payload}", "sys")
             elif kind == "err":
@@ -771,13 +827,13 @@ class Rigid3DStudioApp(ctk.CTk):
             elif kind == "rx":
                 self._handle_rx(payload)
             elif kind == "print_state":
-                self.state.printing = payload in ("printing", "paused")
-                self.state.paused = (payload == "paused")
+                self.printer.printing = payload in ("printing", "paused")
+                self.printer.paused = (payload == "paused")
                 self.btn_pause.configure(
-                    state="normal" if self.state.printing else "disabled",
-                    text="Devam Et" if self.state.paused else "Duraklat",
+                    state="normal" if self.printer.printing else "disabled",
+                    text="Devam Et" if self.printer.paused else "Duraklat",
                 )
-                self.btn_cancel.configure(state="normal" if self.state.printing else "disabled")
+                self.btn_cancel.configure(state="normal" if self.printer.printing else "disabled")
                 self._sync_ui_locks()
             elif kind == "print_progress":
                 idx, total, cmd, elapsed, px, py, pz = payload
@@ -793,8 +849,8 @@ class Rigid3DStudioApp(ctk.CTk):
                 self.print_stats.configure(
                     text=f"%{pct * 100:.1f}  |  Satir: {idx} / {total}\nGecen: {_fmt_dur(elapsed)}  |  Kalan: {_fmt_dur(eta) if pct > 0.005 else '--:--'}  |  Katman: {lyr_txt}"
                 )
-                self.state.pos["X"], self.state.pos["Y"], self.state.pos["Z"] = px, py, pz
-                self.pos_banner.configure(text=f"X: {px:.2f}   Y: {py:.2f}   Z: {pz:.2f}   E: {self.state.pos['E']:.2f}")
+                self.printer.pos["X"], self.printer.pos["Y"], self.printer.pos["Z"] = px, py, pz
+                self.pos_banner.configure(text=f"X: {px:.2f}   Y: {py:.2f}   Z: {pz:.2f}   E: {self.printer.pos['E']:.2f}")
                 self.side_pos.configure(text=f"X: {px:.1f}\nY: {py:.1f}\nZ: {pz:.1f}")
                 self.ctrl_bed_view.set_toolhead(px, py, pz)
                 self.print_bed_view.set_toolhead(px, py, pz)
@@ -805,39 +861,39 @@ class Rigid3DStudioApp(ctk.CTk):
         self.after(50, self._drain_events)
 
     def _handle_rx(self, line: str) -> None:
-        info = parse_line(self.state, line)
+        info = parse_line(self.printer, line)
         upd = info["updated"]
 
         if "caps" in upd:
-            if self.state.caps.get("AUTOREPORT_TEMP") and not self.autoreport_enabled:
+            if self.printer.caps.get("AUTOREPORT_TEMP") and not self.autoreport_enabled:
                 self.autoreport_enabled = True
                 self.engine.send_raw("M155 S2", log_tx=False)
                 self._log("[SISTEM] Otomatik sicaklik bildirimi (M155 S2) acildi.", "sys")
-            caps_on = ", ".join(k for k, v in self.state.caps.items() if v)
+            caps_on = ", ".join(k for k, v in self.printer.caps.items() if v)
             self.fw_label.configure(
-                text=f"Firmware: {self.state.firmware_name}  |  Makine: {self.state.machine_type}\nYetkiler: {caps_on or '-'}"
+                text=f"Firmware: {self.printer.firmware_name}  |  Makine: {self.printer.machine_type}\nYetkiler: {caps_on or '-'}"
             )
 
         if "temp" in upd:
             self.nozzle_pill.configure(
-                text=f"Nozul: {self.state.t_cur:.1f}/{self.state.t_tgt:.0f}° [%{self.state.t_pwm}]",
-                fg_color="#b91c1c" if self.state.t_tgt > 0 else "#5c1f1f",
+                text=f"Nozul: {self.printer.t_cur:.1f}/{self.printer.t_tgt:.0f}° [%{self.printer.t_pwm}]",
+                fg_color="#b91c1c" if self.printer.t_tgt > 0 else "#5c1f1f",
             )
             self.bed_pill.configure(
-                text=f"Tabla: {self.state.b_cur:.1f}/{self.state.b_tgt:.0f}° [%{self.state.b_pwm}]",
-                fg_color="#0284c7" if self.state.b_tgt > 0 else "#1e3a5f",
+                text=f"Tabla: {self.printer.b_cur:.1f}/{self.printer.b_tgt:.0f}° [%{self.printer.b_pwm}]",
+                fg_color="#0284c7" if self.printer.b_tgt > 0 else "#1e3a5f",
             )
-            self.temp_graph.add_sample(self.state.t_cur, self.state.t_tgt, self.state.b_cur, self.state.b_tgt)
+            self.temp_graph.add_sample(self.printer.t_cur, self.printer.t_tgt, self.printer.b_cur, self.printer.b_tgt)
 
         if "pos" in upd:
-            p = self.state.pos
+            p = self.printer.pos
             self.pos_banner.configure(text=f"X: {p['X']:.2f}   Y: {p['Y']:.2f}   Z: {p['Z']:.2f}   E: {p['E']:.2f}")
             self.side_pos.configure(text=f"X: {p['X']:.1f}\nY: {p['Y']:.1f}\nZ: {p['Z']:.1f}")
             self.ctrl_bed_view.set_toolhead(p["X"], p["Y"], p["Z"])
             self.print_bed_view.set_toolhead(p["X"], p["Y"], p["Z"])
 
         if "endstop" in upd:
-            for es, val in self.state.endstops.items():
+            for es, val in self.printer.endstops.items():
                 col = "#dc2626" if val == "TRIGGERED" else ("#15803d" if val == "OPEN" else "#374151")
                 if es in self._endstop_cards:
                     self._endstop_cards[es].configure(text=f"{es}\n{val}", fg_color=col)
@@ -846,12 +902,12 @@ class Rigid3DStudioApp(ctk.CTk):
 
         if "motion" in upd:
             for code in ("M92", "M203", "M201", "M205", "M301"):
-                data = getattr(self.state, code.lower())
+                data = getattr(self.printer, code.lower())
                 for k, ent in self.param_entries[code].items():
                     ent.delete(0, "end")
                     ent.insert(0, f"{data[k]:.2f}")
             self.es_cur.delete(0, "end")
-            self.es_cur.insert(0, f"{self.state.m92['E']:.2f}")
+            self.es_cur.insert(0, f"{self.printer.m92['E']:.2f}")
 
         if info["is_fatal"]:
             self._sync_ui_locks()
@@ -875,7 +931,7 @@ class Rigid3DStudioApp(ctk.CTk):
     def _poll_status(self) -> None:
         if self._closing:
             return
-        if self.state.connected and not self.state.busy and not self.state.printing and not self.state.halted and not self.autoreport_enabled:
+        if self.printer.connected and not self.printer.busy and not self.printer.printing and not self.printer.halted and not self.autoreport_enabled:
             self.engine.send_raw("M105", log_tx=False)
         self.after(2500, self._poll_status)
 
@@ -884,10 +940,10 @@ class Rigid3DStudioApp(ctk.CTk):
         self.engine.send_exclusive(cmds, label)
 
     def _run_safe_raw(self, cmd: str) -> None:
-        if not self.state.connected:
+        if not self.printer.connected:
             self._log("[SISTEM] Once yaziciya baglanin.", "sys")
             return
-        if self.state.printing and not cmd.startswith(("M104 S0", "M140 S0", "M107")):
+        if self.printer.printing and not cmd.startswith(("M104 S0", "M140 S0", "M107")):
             self._log("[SISTEM] Baski sirasinda bu komut engellendi.", "sys")
             return
         self.engine.send_raw(cmd, log_tx=True)
@@ -906,6 +962,11 @@ class Rigid3DStudioApp(ctk.CTk):
         self.history_idx = len(self.cmd_history)
         self.cmd_entry.delete(0, "end")
         up = cmd.upper()
+        # Mutlak konumda sinirin otesindeki Z istegi sinira cekilir (orn. Z200 -> Z186)
+        m = re.match(r"^(G0?[01]\b.*?Z\s*)(\d+(?:\.\d*)?)(.*)$", up)
+        if m and self.engine.zguard.absolute and float(m.group(2)) > Z_LIMIT:
+            cmd = up = f"{m.group(1)}{Z_LIMIT:.0f}{m.group(3)}"
+            self._log(f"[SISTEM] Z istegi {Z_LIMIT:.0f} mm sinirina cekildi.", "sys")
         if up.startswith("M112"):
             self._emergency_stop()
         elif up.startswith("M410"):
@@ -936,8 +997,8 @@ class Rigid3DStudioApp(ctk.CTk):
         self._run_exclusive(["G91", f"G1 {axis}{step:.2f} F{feed:.0f}", "G90", "M114"], f"Jog {axis}")
 
     def _jog_e(self, sign: int) -> None:
-        if self.state.t_cur < 170.0:
-            messagebox.showwarning("Soguk Ekstruder", f"Nozul su an {self.state.t_cur:.1f}°C (<170°C). Marlin soguk hareketi engelleyecektir.")
+        if self.printer.t_cur < 170.0:
+            messagebox.showwarning("Soguk Ekstruder", f"Nozul su an {self.printer.t_cur:.1f}°C (<170°C). Marlin soguk hareketi engelleyecektir.")
             return
         step = _to_float(self.e_step_entry.get(), 5.0) * sign
         feed = _to_float(self.e_feed_entry.get(), 150.0)
@@ -991,9 +1052,9 @@ class Rigid3DStudioApp(ctk.CTk):
             except Exception:
                 pass
             self._fan_after_id = None
-        if not self.state.connected or self.state.halted:
+        if not self.printer.connected or self.printer.halted:
             return
-        if self.state.busy and not self.state.printing:
+        if self.printer.busy and not self.printer.printing:
             self._fan_after_id = self.after(200, self._flush_fan_cmd)
             return
         val = int(round(self.fan_slider.get()))
@@ -1026,7 +1087,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self._log(f"[SISTEM] {n} sicaklik kaydi CSV olarak disari aktarildi.", "ok")
 
     def _goto_quick(self, action: str) -> None:
-        if not all(self.state.homed.values()):
+        if not all(self.printer.homed.values()):
             if not messagebox.askyesno("Home Uyarisi", "Tum eksenler henuz Home (G28) yapilmadi. Yine de devam edilsin mi?"):
                 return
         bx, by, bz = self.cfg.bed_x, self.cfg.bed_y, self.cfg.bed_z
@@ -1035,7 +1096,7 @@ class Rigid3DStudioApp(ctk.CTk):
         m = max(0.0, min(min(bx, by) / 2.0 - 5.0, m))
         zh = _to_float(self.lv_zhop.get(), self.cfg.level_z_hop) if hasattr(self, "lv_zhop") else self.cfg.level_z_hop
         zh = max(2.0, min(bz, zh))
-        cur_z = self.state.pos["Z"]
+        cur_z = self.printer.pos["Z"]
 
         if action == "center":
             cmds = ["G90"]
@@ -1071,7 +1132,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self._run_exclusive(cmds, label)
 
     def _goto_corner(self, corner: str) -> None:
-        if not all(self.state.homed.values()):
+        if not all(self.printer.homed.values()):
             if not messagebox.askyesno("Home Uyarisi", "Tum eksenler henuz Home (G28) yapilmadi. Yine de devam edilsin mi?"):
                 return
         m = _to_float(self.lv_margin.get(), self.cfg.level_margin)
@@ -1088,7 +1149,7 @@ class Rigid3DStudioApp(ctk.CTk):
     def _calc_esteps(self) -> None:
         req = _to_float(self.es_req.get(), 100.0)
         rem = _to_float(self.es_rem.get(), 20.0)
-        cur = _to_float(self.es_cur.get(), self.state.m92["E"])
+        cur = _to_float(self.es_cur.get(), self.printer.m92["E"])
         actual = 120.0 - rem
         if actual <= 1.0:
             self.es_result.configure(text="Hata: Kalan mesafe gecersiz (<1 mm itildi).", text_color="#f87171")
@@ -1176,18 +1237,29 @@ class Rigid3DStudioApp(ctk.CTk):
             return
         if self.program.out_of_bounds and not messagebox.askyesno("Sinir Uyarisi", "Model tabla sinirlarini asiyor. Yine de baslatilsin mi?"):
             return
+        prog = self.program
+        summary = (
+            f"Dosya: {prog.path.name}\n"
+            f"Yukseklik: {prog.max_z:.1f} mm (sinir {Z_LIMIT:.0f} mm)\n"
+            f"Katman: {len(prog.layers)}\n"
+            f"Filament: {prog.filament_mm / 1000.0:.2f} m\n"
+            f"Tahmini sure: {self._fmt_duration(prog.est_seconds)}\n\n"
+            "Tabla bos ve temiz mi? Baski baslatilsin mi?"
+        )
+        if not messagebox.askyesno("Baski Onayi", summary):
+            return
         self.engine.start_print(self.program.lines, use_checksum=self.checksum_var.get())
 
     def _toggle_pause(self) -> None:
-        self.engine.set_paused(not self.state.paused)
+        self.engine.set_paused(not self.printer.paused)
 
     def _run_full_diag(self) -> None:
-        self.state.diag_log.clear()
+        self.printer.diag_log.clear()
         self._run_exclusive(["M115", "M119", "M114", "M105", "M503"], "Tam Teshis")
 
     def _build_diag_text(self) -> str:
         header = f"Rigid3D Zero2 Studio v{__version__} — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        return header + ("\n".join(self.state.diag_log) if self.state.diag_log else "Henuz teshis verisi yok.")
+        return header + ("\n".join(self.printer.diag_log) if self.printer.diag_log else "Henuz teshis verisi yok.")
 
     def _copy_diag(self) -> None:
         self.clipboard_clear()
@@ -1215,7 +1287,7 @@ class Rigid3DStudioApp(ctk.CTk):
         self._log("[SISTEM] Ayarlar settings.json dosyasina kaydedildi.", "ok")
 
     def _on_close(self) -> None:
-        if self.state.printing and not messagebox.askyesno("Baski Suruyor", "Baski iptal edilip program kapatilsin mi?"):
+        if self.printer.printing and not messagebox.askyesno("Baski Suruyor", "Baski iptal edilip program kapatilsin mi?"):
             return
         if self._fan_after_id is not None:
             try:
